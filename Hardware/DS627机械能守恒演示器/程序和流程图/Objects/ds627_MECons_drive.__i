@@ -1,0 +1,1 @@
+"USER\ds627_MECons_drive.c" XSMALL INTR2 BROWSE INCDIR(.\USER;.\Library) DEBUG PRINT(.\Listings\ds627_MECons_drive.lst) OBJECT(.\Objects\ds627_MECons_drive.obj)

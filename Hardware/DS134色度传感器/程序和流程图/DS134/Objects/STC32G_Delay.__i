@@ -1,0 +1,1 @@
+"Library\STC32G_Delay.c" XSMALL INTR2 BROWSE INCDIR(.\USER;.\Library) DEBUG PRINT(.\Listings\STC32G_Delay.lst) OBJECT(.\Objects\STC32G_Delay.obj)

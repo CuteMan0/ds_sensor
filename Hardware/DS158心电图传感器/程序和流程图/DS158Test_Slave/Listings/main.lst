@@ -1,0 +1,92 @@
+C251 COMPILER V5.60.0,  main                                                               15/08/26  10:00:33  PAGE 1   
+
+
+C251 COMPILER V5.60.0, COMPILATION OF MODULE main
+OBJECT MODULE PLACED IN .\Objects\main.obj
+COMPILER INVOKED BY: C:\Keil_v5\C251\BIN\C251.EXE USER\main.c XSMALL INTR2 BROWSE INCDIR(.\USER;.\Library) DEBUG PRINT(.
+                    -\Listings\main.lst) OBJECT(.\Objects\main.obj) 
+
+stmt  level    source
+
+    1          // 测试工作频率为 24 MHz
+    2          #include <string.h>
+    3          //------------------------------STC函数库文件--------------------------
+    4          #include "stc32g.h"
+    5          #include "stc32_stc8_usb.h"
+    6          #include "STC32G_GPIO.h"
+    7          #include "STC32G_Delay.h"
+    8          //------------------------------用户文件------------------------------
+    9          #include "USB_CDC_drive.h"
+   10          #include "KEY_drive.h"
+   11          #include "LED_drive.h"
+   12          #include "adc_drive.h"
+   13          
+   14          #include "log.h"
+   15          #include "iir.h"
+   16          
+   17          void main(void)
+   18          {
+   19   1          u16 ECG;
+   20   1          ADC_Handle_t adc0;
+   21   1      
+   22   1          float fs = 1000.0f;     // 采样频率1kHz
+   23   1          float f0 = 50.0f;       // 50Hz陷波
+   24   1          float r = 0.9f;         // 极半径
+   25   1      
+   26   1          float input, output;
+   27   1      
+   28   1          NotchFilterFixed filter1;
+   29   1          NotchFilterFixed filter2;
+   30   1          NotchFilterFixed filter3;
+   31   1          notch_fixed_init(&filter1, fs, f0, r);
+   32   1          notch_fixed_init(&filter2, fs, f0, r);
+   33   1          notch_fixed_init(&filter3, fs, f0, r);
+   34   1          WTST = 0;  // 设置程序指令延时参数，赋值为0可将CPU执行指令的速度设置为最快
+   35   1          EAXFR = 1; // 扩展寄存器(XFR)访问使能
+   36   1          CKCON = 0; // 提高访问XRAM速度
+   37   1      
+   38   1          USB_CDC_Initialization();
+   39   1      
+   40   1          adc_init(&adc0, 0, 3.3f);
+   41   1          EA = 1;
+   42   1          while (DeviceState != DEVSTATE_CONFIGURED)
+   43   1              ;
+   44   1      
+   45   1          while (1)
+   46   1          {
+   47   2              adc_get(&adc0);
+   48   2              input = adc_to_q15(adc0.raw);
+   49   2              output = notch_fixed_process(&filter1, input);
+   50   2              output = notch_fixed_process(&filter2, output);
+   51   2              output = notch_fixed_process(&filter3, output);
+   52   2              printf("%.4f,%.4f\n",
+   53   2                     input / 32768.0f, output / 32768.0f);
+   54   2          }
+   55   1      }
+*** WARNING C47 IN LINE 19 OF USER\main.c: 'ECG': unreferenced local variable
+
+
+C251 COMPILER V5.60.0,  main                                                               15/08/26  10:00:33  PAGE 2   
+
+Module Information          Static   Overlayable
+------------------------------------------------
+  code size            =       280     ------
+  ecode size           =    ------     ------
+  data size            =    ------     ------
+  idata size           =    ------     ------
+  pdata size           =    ------     ------
+  xdata size           =    ------     ------
+  xdata-const size     =    ------     ------
+  edata size           =    ------         69
+  bit size             =    ------     ------
+  ebit size            =    ------     ------
+  bitaddressable size  =    ------     ------
+  ebitaddressable size =    ------     ------
+  far data size        =    ------     ------
+  huge data size       =    ------     ------
+  const size           =    ------     ------
+  hconst size          =        11     ------
+End of Module Information.
+
+
+C251 COMPILATION COMPLETE.  1 WARNING(S),  0 ERROR(S)

@@ -1,0 +1,313 @@
+C251 COMPILER V5.60.0,  ds627_MECons_drive                                                 11/08/26  08:41:05  PAGE 1   
+
+
+C251 COMPILER V5.60.0, COMPILATION OF MODULE ds627_MECons_drive
+OBJECT MODULE PLACED IN .\Objects\ds627_MECons_drive.obj
+COMPILER INVOKED BY: C:\Keil_v5\C251\BIN\C251.EXE USER\ds627_MECons_drive.c XSMALL INTR2 BROWSE INCDIR(.\USER;.\Library)
+                    - DEBUG PRINT(.\Listings\ds627_MECons_drive.lst) OBJECT(.\Objects\ds627_MECons_drive.obj) 
+
+stmt  level    source
+
+    1          /**
+    2           * @file    ds627_MECons_drive.c
+    3           * @brief   DS627 机械能守恒演示器 驱动层实现
+    4           * @details 本文件实现了机械能守恒演示器的核心驱动功能，包括：
+    5           *          - 红外光电门传感器信号采集（外部中断 + 定时器测速）
+    6           *          - 旋臂经过各角度位置时的瞬时速度计算
+    7           *          - 各测量点的动能、势能及总机械能计算
+    8           *          - 通过USB串口输出测量数据
+    9           * @note    硬件平台：STC32G 系列单片机
+   10           */
+   11          
+   12          #include "DS627_MECons_drive.h"
+   13          
+   14          #include <math.h>
+   15          #include <stdio.h>
+   16          #include <string.h>
+   17          
+   18          #include "STC32G_Delay.h"
+   19          #include "STC32G_GPIO.h"
+   20          #include "STC32G_Exti.h"
+   21          #include "STC32G_NVIC.h"
+   22          #include "STC32G_Timer.h"
+   23          #include "stc32_stc8_usb.h"
+   24          
+   25          /*===========================================================================
+   26           * 物理常量与实验参数宏定义
+   27           *===========================================================================*/
+   28          #define LENGTH 0.277         // m  旋臂转动半径（质心到转轴距离）
+   29          #define NUMS 5              // 测量点数量（挡片个数）
+   30          #define RELEASE_ANGLE 60.0f // °  旋臂释放时的初始角度
+   31          #define M 0.03f             // kg 旋臂整体等效质量
+   32          #define G 9.80665f          // m/s^2 重力加速度标准值
+   33          #define PI 3.1415926f       // 圆周率
+   34          
+   35          #define T_RISE 8 //8 * 10us 上升沿时间
+   36          
+   37          /*===========================================================================
+   38           * 全局数据数组
+   39           *===========================================================================*/
+   40          
+   41          /** @brief 各测量点的瞬时速度 (m/s) */
+   42          float speed[NUMS] = {0};
+   43          
+   44          /** @brief 各测量点的总机械能 (J)，Ek + Ep */
+   45          float energy_dynamic[NUMS] = {0};
+   46          
+   47          /** @brief 各测量点对应的角度 (°) */
+   48          float theta[NUMS] =
+   49              {
+   50                  //    50,
+   51                  //    45,
+   52                  //    40,
+   53                  33, /**< 第4个挡片位置角度 */
+   54                  25, /**< 第5个挡片位置角度 */
+   55                  16, /**< 第6个挡片位置角度 */
+   56                  10, /**< 第7个挡片位置角度 */
+   57                  0   /**< 第8个挡片位置角度（最低点） */
+   58          };
+C251 COMPILER V5.60.0,  ds627_MECons_drive                                                 11/08/26  08:41:05  PAGE 2   
+
+   59          
+   60          /*===========================================================================
+   61           * 数据结构定义
+   62           *===========================================================================*/
+   63          
+   64          /**
+   65           * @brief 机械能守恒实验数据结构体
+   66           * @details 将速度、动能/总能、角度三个数组的指针封装在一起，
+   67           *          便于统一管理和传递实验数据。
+   68           */
+   69          typedef struct
+   70          {
+   71              float *pspeed;      /**< 指向各测量点速度数组的指针 */
+   72              float *penergy_dyn; /**< 指向各测量点总机械能数组的指针 */
+   73              float *ptheta;      /**< 指向各测量点角度数组的指针 */
+   74          } mecons_t;
+   75          
+   76          /** @brief 机械能守恒实验数据全局实例 */
+   77          mecons_t me_h;
+   78          
+   79          /*===========================================================================
+   80           * 硬件引脚定义
+   81           *===========================================================================*/
+   82          
+   83          /**
+   84           * @brief 红外对射管使能引脚
+   85           * @note  P2^0 = 1 时红外发射管发光;
+   86           *        P2^0 = 0 时被遮挡，触发外部中断 (下降沿)
+   87           */
+   88          sbit IR_EN = P2 ^ 0;
+   89          
+   90          /*===========================================================================
+   91           * 硬件初始化函数
+   92           *===========================================================================*/
+   93          
+   94          /**
+   95           * @brief  配置外部中断 INT0 (P3.2)
+   96           * @note   使用上升沿和下降沿均触发模式 (EXT_MODE_RiseFall),
+   97           *         用于检测红外光电门信号的变化;
+   98           *         中断优先级为 Priority_1
+   99           */
+  100          static void Exti_config(void)
+  101          {
+  102   1          EXTI_InitTypeDef Exti_InitStructure;
+  103   1      
+  104   1          Exti_InitStructure.EXTI_Mode = EXT_MODE_RiseFall;
+  105   1          Ext_Inilize(EXT_INT0, &Exti_InitStructure);
+  106   1          NVIC_INT0_Init(ENABLE, Priority_1);
+  107   1      }
+  108          
+  109          /**
+  110           * @brief  配置定时器 Timer0
+  111           * @note   模式: 16位自动重载;
+  112           *         时钟源: 12T 分频（系统时钟/12）;
+  113           *         分频器 PS=19, 系统主频假定 24MHz 时，
+  114           *         计数周期 = 12/(24M) * (19+1) = 10us，即每 0.01ms 计数一次;
+  115           *         初始状态为关闭，测速时由中断服务程序启停
+  116           */
+  117          static void Timer_config(void)
+  118          {
+  119   1          TIM_InitTypeDef TIM_InitStructure;
+  120   1      
+  121   1          TIM_InitStructure.TIM_Mode = TIM_16BitAutoReload;
+  122   1          TIM_InitStructure.TIM_ClkSource = TIM_CLOCK_12T;
+  123   1          TIM_InitStructure.TIM_ClkOut = DISABLE;
+  124   1          TIM_InitStructure.TIM_Value = 0;
+C251 COMPILER V5.60.0,  ds627_MECons_drive                                                 11/08/26  08:41:05  PAGE 3   
+
+  125   1          TIM_InitStructure.TIM_PS = 19;
+  126   1          TIM_InitStructure.TIM_Run = DISABLE;
+  127   1          Timer_Inilize(Timer0, &TIM_InitStructure);
+  128   1      }
+  129          
+  130          /**
+  131           * @brief  机械能守恒实验模块初始化
+  132           * @details 依次完成以下初始化工作：
+  133           *          1. 使能红外发射管 (IR_EN = 1)
+  134           *          2. 配置 P2.0 为推挽输出，P3.2 为带上拉输入
+  135           *          3. 延时 100ms 等待外设稳定
+  136           *          4. 配置外部中断 INT0
+  137           *          5. 配置定时器 Timer0
+  138           *          6. 将全局数据数组绑定到 me_h 结构体实例
+  139           */
+  140          void ME_Init(void)
+  141          {
+  142   1          /* 红外发射管使能，高电平发光 */
+  143   1      //    IR_EN = 1;
+  144   1          /* 配置 P2.0 为推挽输出模式，驱动红外发射管 */
+  145   1      //    P2_MODE_OUT_PP(GPIO_Pin_0);
+  146   1          /* 配置 P3.2 (INT0) 为带上拉输入模式，接收红外接收管信号 */
+  147   1          P3_MODE_IO_PU(GPIO_Pin_2);
+  148   1          P3_PULL_UP_ENABLE(GPIO_Pin_2);
+  149   1          /* 延时等待外设稳定 */
+  150   1          delay_ms(100);
+  151   1          /* 配置外部中断 */
+  152   1          Exti_config();
+  153   1          /* 配置定时器 */
+  154   1          Timer_config();
+  155   1      
+  156   1          /* 将全局数据数组的地址赋给结构体指针成员 */
+  157   1          me_h.penergy_dyn = energy_dynamic;
+  158   1          me_h.pspeed = speed;
+  159   1          me_h.ptheta = theta;
+  160   1      }
+  161          
+  162          /*===========================================================================
+  163           * 核心数据处理函数
+  164           *===========================================================================*/
+  165          
+  166          /**
+  167           * @brief  处理光电门测速数据并计算各点机械能
+  168           * @details 当外部中断 ISR 中设置 data_unlocked 标志后, 主循环调用本函数:
+  169           *          1. 根据计数值 tick_count 计算瞬时速度
+  170           *          2. 遍历所有已记录的测量点
+  171           *          3. 计算各点的动能 Ek = 0.5 * m * v^2
+  172           *          4. 计算各点的势能 Ep = m * g * r * (cosθ? - cosθ)
+  173           *             其中 θ? = 64° 为释放初始角度
+  174           *          5. 计算总机械能 E = Ek + Ep，验证机械能守恒
+  175           *          6. 通过 printf 输出各测量点的角度、速度、动能、势能、总机械能
+  176           * @note   数据就绪标志 data_unlocked 在外部中断 ISR 中置位，
+  177           *         本函数处理完毕后清除该标志。
+  178           * @note   能量计算假设零势能面在转轴水平面上，
+  179           *         即最低点 (θ=0°) 处势能最低。
+  180           */
+  181          void ME_GetSpeed(void)
+  182          {
+  183   1          /** @brief 当前写入位置的环形缓冲区索引 */
+  184   1          static u8 pos = 0;
+  185   1          static u8 valid_num = 0;
+  186   1          u8 i;
+  187   1      
+  188   1          /* 检查是否有新的测速数据就绪 */
+  189   1          if (data_unlcoked)
+  190   1          {
+C251 COMPILER V5.60.0,  ds627_MECons_drive                                                 11/08/26  08:41:05  PAGE 4   
+
+  191   2              /* 计数值为 0 表示挡片通过时间极短或异常，跳过本次处理 */
+  192   2              if (tick_count == 0)
+  193   2              {
+  194   3                  data_unlcoked = 0;
+  195   3                  return;
+  196   3              }
+  197   2      
+  198   2              /*------------------------------------------------------------------
+  199   2               * 瞬时速度计算
+  200   2               *  挡片宽度: 5mm = 0.005m
+  201   2               *  tick_count 单位: 0.01ms (10us)
+  202   2               *  通过时间 t(s) = tick_count * 0.01ms = tick_count * 1e-5 s
+  203   2               *  瞬时速度 v = 挡片宽度 / 通过时间
+  204   2               *              = 0.005 / (tick_count * 1e-5)
+  205   2               *              = 500 / tick_count  (m/s)
+  206   2               *------------------------------------------------------------------*/
+  207   2              *(me_h.pspeed + pos) = 500 / (float)(tick_count + T_RISE);
+  208   2      
+  209   2              /* 输出本次计数值对应的挡片通过时间 (单位: ms) */
+  210   2              printf_usb("count=%.4f\r\n", (tick_count + T_RISE) * 0.01);
+  211   2      
+  212   2              /* 环形缓冲区索引递增，循环覆盖旧数据 */
+  213   2              pos = (pos + 1) % NUMS;
+  214   2              
+  215   2              /* 有效数据数量增加 */
+  216   2              valid_num++;
+  217   2              
+  218   2              /* 没填满，不输出 */
+  219   2              if (valid_num < NUMS)
+  220   2              {
+  221   3                  data_unlcoked = 0;
+  222   3                  return;
+  223   3              }
+  224   2              valid_num = 0;
+  225   2              /*------------------------------------------------------------------
+  226   2               * 遍历所有测量点，计算动能、势能、总机械能
+  227   2               *------------------------------------------------------------------*/
+  228   2              printf_usb("序号  高度        速度         重力势能      动能         机械能\r\n");
+  229   2              for (i = 0; i < NUMS; i++)
+  230   2              {
+  231   3                  /**
+  232   3                   * 动能计算: Ek = 0.5 * m * v^2
+  233   3                   * @note 旋臂为刚体，表达式采用 m*v^2 简化模型，
+  234   3                   *       将转动动能等效为质心平动动能
+  235   3                   */
+  236   3                  float kinetic = 0.5f * M * me_h.pspeed[i] * me_h.pspeed[i];
+  237   3      
+  238   3                  /** 角度转弧度: θ_rad = θ_deg * π / 180 */
+  239   3                  float theta_rad = me_h.ptheta[i] * PI / 180.0f;
+  240   3      
+  241   3                  /**
+  242   3                   * 势能计算（以转轴水平面为参考零势能面）
+  243   3                   * Ep = m * g * h
+  244   3                   * 高度变化: Δh = r * (cosθ? - cosθ)
+  245   3                   * 其中:
+  246   3                   *   θ? = 64° 释放初始角度 (最高点)
+  247   3                   *   θ   = 当前测量点角度
+  248   3                   *   当 θ < θ? 时，旋臂下降，cosθ > cosθ?，Ep 为正，合理
+  249   3                   */
+  250   3                  float height = LENGTH * (cos(RELEASE_ANGLE * PI / 180.0f) - cos(theta_rad));
+  251   3                  float potential = M * G * height;
+  252   3      
+  253   3                  /** 总机械能: E = Ek + Ep (理论上应保持不变，验证守恒) */
+  254   3                  me_h.penergy_dyn[i] = kinetic + potential;
+  255   3      
+  256   3                  /* 格式化输出各测量点数据 */
+C251 COMPILER V5.60.0,  ds627_MECons_drive                                                 11/08/26  08:41:05  PAGE 5   
+
+  257   3                  printf_usb(
+  258   3                      "%2d    h=%7.4fm  v=%6.3fm/s  Ep=%7.4fJ  Ek=%7.4fJ  E=%7.4fJ\r\n",
+  259   3                      i + 1,
+  260   3                      height,
+  261   3                      me_h.pspeed[i],
+  262   3                      potential,
+  263   3                      kinetic,
+  264   3                      me_h.penergy_dyn[i]
+  265   3                  );
+  266   3              }
+  267   2      
+  268   2              /* 数据处理完成，清除数据就绪标志 */
+  269   2              data_unlcoked = 0;
+  270   2          }
+  271   1      }
+
+
+Module Information          Static   Overlayable
+------------------------------------------------
+  code size            =       568     ------
+  ecode size           =    ------     ------
+  data size            =    ------     ------
+  idata size           =    ------     ------
+  pdata size           =    ------     ------
+  xdata size           =    ------     ------
+  xdata-const size     =    ------     ------
+  edata size           =        74         25
+  bit size             =    ------     ------
+  ebit size            =    ------     ------
+  bitaddressable size  =    ------     ------
+  ebitaddressable size =    ------     ------
+  far data size        =    ------     ------
+  huge data size       =    ------     ------
+  const size           =    ------     ------
+  hconst size          =       224     ------
+End of Module Information.
+
+
+C251 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)
